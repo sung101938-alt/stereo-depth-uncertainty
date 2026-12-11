@@ -1,0 +1,10 @@
+# Large dataset & archives (do NOT commit MS2 raw files)
+MS2dataset/
+*.tar.bz2
+*.zip
+
+# Python / Jupyter cache
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
