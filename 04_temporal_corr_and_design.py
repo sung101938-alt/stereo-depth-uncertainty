@@ -1,13 +1,16 @@
 """
 Temporal Correlation Analysis on Consecutive MS2 Frames & Design Guideline Calculations.
-- Reads rgb/img_left_timestamp.txt to check actual MS2 frame interval (~9.9 Hz mean, 133.3 ms median)
+- Reads rgb/img_left_timestamp.txt to verify actual MS2 frame interval (~9.9 Hz mean, 133.3 ms median)
 - Computes 100-frame consecutive inlier disparity median time series (10-20 m, 20-30 m):
     * Time mean (fixed bias)
-    * Demeaned frame-level std
+    * Demeaned frame-level std (common component across pixels)
     * Lag 1..10 autocorrelation rho(k)
     * 2-frame diff factor sqrt(2*(1 - rho1))
-    * AR(1) Monte Carlo linear-fit slope std ratio & crossover D_c (Table 4)
-- Computes speed-dependent stopping distances & Eq. (2) depth errors (Table 5)
+    * Time-aligned AR(1) Monte Carlo crossover D_c (Table 4):
+        1) Single-pixel conservative worst-case (sigma_x = 1.264 / 1.379 px)
+        2) Object-average common component (sigma_common = 0.424 / 0.210 px)
+        Both at 30 Hz (time-scaled rho1^(1/3)) and actual 9.9 Hz (N=10)
+- Computes speed-dependent stopping distances & Eq. (2) depth errors (Table 6)
 - Computes range-accuracy crossover D_{c,R} and Eq. (6) parameter sensitivities (Sec. 4.1-4.3)
 """
 
@@ -75,7 +78,8 @@ def autocorr_lags(series, max_lag=10):
     return np.zeros(max_lag) if denom <= 1e-12 else np.array([np.sum(x[:-k] * x[k:]) / denom for k in range(1, max_lag + 1)])
 
 
-def ar1_mc_crossover(fB, sigma_x, rho1, fps, T_win=1.0, n_trials=50000, seed=42):
+def ar1_mc_crossover(fB, sigma_x, rho_step, fps, T_win=1.0, n_trials=50000, seed=42):
+    """AR(1) Monte Carlo linear-fit slope std ratio & crossover distance D_c."""
     N = max(3, int(round(fps * T_win)))
     dt = 1.0 / fps
     t = np.arange(N, dtype=np.float64) * dt
@@ -86,9 +90,9 @@ def ar1_mc_crossover(fB, sigma_x, rho1, fps, T_win=1.0, n_trials=50000, seed=42)
     rng = np.random.default_rng(seed)
     eps = np.empty((n_trials, N), dtype=np.float64)
     eps[:, 0] = rng.normal(0.0, 1.0, size=n_trials)
-    innov = np.sqrt(max(1.0 - rho1 ** 2, 0.0))
+    innov = np.sqrt(max(1.0 - rho_step ** 2, 0.0))
     for k in range(1, N):
-        eps[:, k] = rho1 * eps[:, k - 1] + innov * rng.normal(0.0, 1.0, size=n_trials)
+        eps[:, k] = rho_step * eps[:, k - 1] + innov * rng.normal(0.0, 1.0, size=n_trials)
 
     slopes = ((eps - eps.mean(axis=1, keepdims=True)) @ t_c) / denom
     ratio_slope = slopes.std(ddof=1) / (1.0 / fit_factor)
@@ -98,7 +102,7 @@ def ar1_mc_crossover(fB, sigma_x, rho1, fps, T_win=1.0, n_trials=50000, seed=42)
 
 
 def print_design_guidelines(fB_ms2=228.73, sx_ms2=1.264):
-    print("\n=== Stopping Distance & Depth Uncertainty (Table 5: tau=0.1 s, a=7 m/s^2) ===")
+    print("\n=== Stopping Distance & Depth Uncertainty (Table 6: tau=0.1 s, a=7 m/s^2) ===")
     tau, a = 0.1, 7.0
     for v_kmh in [30, 60, 100]:
         v = v_kmh / 3.6
@@ -162,14 +166,21 @@ def main():
         print(f"\n=== Temporal Correlation [{label}] {seq_name} (mean FPS={mean_fps:.2f} Hz, med dt={med_dt*1000:.1f} ms) ===")
         for b in DIST_BINS:
             s = np.array(series_map[b], dtype=np.float64)
+            fstd = float(np.std(s, ddof=1))
             rhos = autocorr_lags(s, 10)
             rho1 = float(rhos[0])
-            print(f"  [{b[0]:.0f}-{b[1]:.0f} m] mean={np.mean(s):+.4f} px | frame_std={np.std(s, ddof=1):.4f} px | "
+            print(f"  [{b[0]:.0f}-{b[1]:.0f} m] mean={np.mean(s):+.4f} px | frame_std={fstd:.4f} px | "
                   f"rho1={rho1:+.3f}, rho5={rhos[4]:+.3f}, rho10={rhos[9]:+.3f} | diff_factor={np.sqrt(2*(1-rho1)):.3f}")
             if b == (10.0, 20.0):
-                for tag, fps_v in [("30 Hz (model ref)", 30.0), (f"{mean_fps:.1f} Hz (actual mean)", mean_fps)]:
-                    N_w, r_s, dc_i, dc_a = ar1_mc_crossover(fB, sx_ref, rho1, fps_v)
-                    print(f"    AR(1) [{tag}, N={N_w}]: slope_ratio={r_s:.3f} | D_c: {dc_i:.2f} -> {dc_a:.2f} m")
+                rho_30hz = rho1 ** (mean_fps / 30.0)
+                for mode_lbl, sx_use in [("Single-pixel worst-case", sx_ref), ("Object-avg common std", fstd)]:
+                    for tag, fps_v, rho_use in [
+                        ("30 Hz (time-scaled rho)", 30.0, rho_30hz),
+                        (f"{mean_fps:.1f} Hz (actual mean)", mean_fps, rho1),
+                    ]:
+                        N_w, r_s, dc_i, dc_a = ar1_mc_crossover(fB, sx_use, rho_use, fps_v)
+                        print(f"    [{mode_lbl:23s}] {tag:24s} (N={N_w:2d}, rho={rho_use:.3f}): "
+                              f"ratio={r_s:.3f} | D_c: iid={dc_i:.2f} -> AR(1)={dc_a:.2f} m")
 
 
 if __name__ == "__main__":
